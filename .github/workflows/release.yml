@@ -1,105 +1,157 @@
-name: Build & Publish to pkgd
+name: Release Pipeline
 
 on:
   push:
     tags:
       - "v*"
-
-env:
-  PKG_NAME: serve
-  PKGD_REGISTRY: https://pkgd.cc
+  workflow_dispatch:
+    inputs:
+      channel:
+        description: "Target pkgd release channel"
+        required: false
+        default: "stable"
+        type: choice
+        options:
+          - stable
+          - beta
+          - canary
 
 jobs:
-  publish:
+  meta:
+    name: Resolve Version & Channel
     runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.resolve.outputs.version }}
+      channel: ${{ steps.resolve.outputs.channel }}
+      profile: ${{ steps.resolve.outputs.profile }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Determine release channel & version
-        id: meta
+      - name: Determine version, channel, and Cargo profile
+        id: resolve
         run: |
-          TAG="${GITHUB_REF_NAME}"
-          VERSION="${TAG#v}"
-          if [[ "$TAG" == *"-canary"* ]]; then
-            CHANNEL="canary"
-            PROFILE="canary"
-          elif [[ "$TAG" == *"-beta"* ]]; then
-            CHANNEL="beta"
-            PROFILE="release"
+          CARGO_VER=$(grep -m1 '^version' Cargo.toml | sed -E 's/.*"([^"]+)".*/\1/')
+          if [ "${{ github.event_name }}" = "push" ]; then
+            TAG="${GITHUB_REF_NAME}"
+            VERSION="${TAG#v}"
+            if [[ "$TAG" == *"-canary"* ]]; then
+              CHANNEL="canary"
+            elif [[ "$TAG" == *"-beta"* ]]; then
+              CHANNEL="beta"
+            else
+              CHANNEL="stable"
+            fi
           else
-            CHANNEL="stable"
+            VERSION="$CARGO_VER"
+            CHANNEL="${{ github.event.inputs.channel || 'stable' }}"
+          fi
+
+          if [ "$CHANNEL" = "canary" ]; then
+            PROFILE="canary"
+          else
             PROFILE="release"
           fi
+
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
           echo "channel=$CHANNEL" >> "$GITHUB_OUTPUT"
           echo "profile=$PROFILE" >> "$GITHUB_OUTPUT"
 
-      - name: Install Rust & cross-compilation toolchains
-        run: |
-          rustup toolchain install stable
-          rustup target add \
-            x86_64-unknown-linux-musl \
-            aarch64-unknown-linux-musl \
-            x86_64-unknown-linux-gnu \
-            aarch64-unknown-linux-gnu
-          sudo apt-get update && sudo apt-get install -y \
-            musl-tools \
-            gcc-aarch64-linux-gnu
+  build:
+    name: Build Linux Binaries (${{ matrix.target }})
+    needs: meta
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            suffix: -amd64-glibc
+          - target: x86_64-unknown-linux-musl
+            suffix: -amd64-musl
+          - target: aarch64-unknown-linux-gnu
+            suffix: -arm64-glibc
+          - target: aarch64-unknown-linux-musl
+            suffix: -arm64-musl
 
-      - name: Build binaries for all targets
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install cross-compilation tools
+        run: |
+          sudo apt-get update && sudo apt-get install -y musl-tools gcc-aarch64-linux-gnu
+
+      - name: Build binary
         env:
-          PKGD_CHANNEL: ${{ steps.meta.outputs.channel }}
+          PKGD_CHANNEL: ${{ needs.meta.outputs.channel }}
           CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
           CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER: aarch64-linux-gnu-gcc
-        run: |
-          TARGETS=(
-            "x86_64-unknown-linux-musl"
-            "aarch64-unknown-linux-musl"
-            "x86_64-unknown-linux-gnu"
-            "aarch64-unknown-linux-gnu"
-          )
-          for target in "${TARGETS[@]}"; do
-            cargo build --profile "${{ steps.meta.outputs.profile }}" --target "$target"
-          done
+        run: cargo build --profile ${{ needs.meta.outputs.profile }} --target ${{ matrix.target }}
 
-      - name: Install pkgd CLI
-        run: |
-          curl -fsSL https://pkgd.cc/install.sh | sh
-          echo "$HOME/.pkgd/bin" >> "$GITHUB_PATH"
+      - name: Upload built binary
+        uses: actions/upload-artifact@v4
+        with:
+          name: serve${{ matrix.suffix }}
+          path: target/${{ matrix.target }}/${{ needs.meta.outputs.profile }}/serve
 
-      - name: Package & publish to pkgd
+  publish-to-pkgd:
+    name: Publish serve to pkgd Registry
+    needs: [meta, build]
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download pkgd CLI via gh
         env:
+          GH_TOKEN: ${{ secrets.GH_TOKEN || secrets.GITHUB_TOKEN }}
+        run: |
+          gh release download --repo cv-rf/pkgd --pattern "pkgd-linux-amd64-glibc.tar.gz" -D /tmp/pkgd
+          tar -xzf /tmp/pkgd/pkgd-linux-amd64-glibc.tar.gz -C /tmp/pkgd
+          install -Dm755 /tmp/pkgd/pkgd-linux-amd64-glibc /usr/local/bin/pkgd
+
+      - name: Download built serve binary
+        uses: actions/download-artifact@v4
+        with:
+          name: serve-amd64-musl
+          path: ./dist/bin
+
+      - name: Prepare dist package directory
+        run: |
+          chmod +x ./dist/bin/serve
+          if [ -f README.md ]; then
+            cp README.md ./dist/README.md
+          fi
+
+          cat > ./dist/manifest.json <<EOF
+          {
+            "name": "@global/serve",
+            "version": "${{ needs.meta.outputs.version }}",
+            "description": "Instant zero-config static HTTP file server",
+            "author": "atticl",
+            "license": "MIT",
+            "dependencies": []
+          }
+          EOF
+          cat ./dist/manifest.json
+
+      - name: Publish serve to pkgd Registry
+        env:
+          PKGD_REGISTRY_URL: ${{ vars.PKGD_REGISTRY_URL || 'https://pkgd.cc' }}
           PKGD_TOKEN: ${{ secrets.PKGD_TOKEN }}
         run: |
-          PROFILE="${{ steps.meta.outputs.profile }}"
-          CHANNEL="${{ steps.meta.outputs.channel }}"
-          VERSION="${{ steps.meta.outputs.version }}"
-
-          pkgd publish \
-            --name "$PKG_NAME" \
-            --version "$VERSION" \
-            --channel "$CHANNEL" \
-            --arch x86_64 --libc musl \
-            --bin "target/x86_64-unknown-linux-musl/${PROFILE}/serve"
-
-          pkgd publish \
-            --name "$PKG_NAME" \
-            --version "$VERSION" \
-            --channel "$CHANNEL" \
-            --arch aarch64 --libc musl \
-            --bin "target/aarch64-unknown-linux-musl/${PROFILE}/serve"
-
-          pkgd publish \
-            --name "$PKG_NAME" \
-            --version "$VERSION" \
-            --channel "$CHANNEL" \
-            --arch x86_64 --libc gnu \
-            --bin "target/x86_64-unknown-linux-gnu/${PROFILE}/serve"
-
-          pkgd publish \
-            --name "$PKG_NAME" \
-            --version "$VERSION" \
-            --channel "$CHANNEL" \
-            --arch aarch64 --libc gnu \
-            --bin "target/aarch64-unknown-linux-gnu/${PROFILE}/serve"
+          if [ -z "$PKGD_TOKEN" ]; then
+            echo "PKGD_TOKEN secret not set; skipping pkgd registry publish."
+            exit 0
+          fi
+          pkgd login --token "$PKGD_TOKEN"
+          pkgd publish ./dist --channel "${{ needs.meta.outputs.channel }}"
