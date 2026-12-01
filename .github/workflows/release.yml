@@ -139,6 +139,7 @@ jobs:
           {
             "name": "@global/serve",
             "version": "${{ needs.meta.outputs.version }}",
+            "channel": "${{ needs.meta.outputs.channel }}",
             "description": "Instant zero-config static HTTP file server",
             "author": "atticl",
             "license": "MIT",
