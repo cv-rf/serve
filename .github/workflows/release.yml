@@ -30,10 +30,12 @@ jobs:
 
       - name: Determine version, channel, and Cargo profile
         id: resolve
+        shell: bash
         run: |
           CARGO_VER=$(grep -m1 '^version' Cargo.toml | sed -E 's/.*"([^"]+)".*/\1/')
-          if [ "${{ github.event_name }}" = "push" ]; then
-            TAG="${GITHUB_REF_NAME}"
+          TAG="${GITHUB_REF_NAME}"
+
+          if [[ "$TAG" == v* ]]; then
             VERSION="${TAG#v}"
             if [[ "$TAG" == *"-canary"* ]]; then
               CHANNEL="canary"
@@ -47,12 +49,13 @@ jobs:
             CHANNEL="${{ github.event.inputs.channel || 'stable' }}"
           fi
 
-          if [ "$CHANNEL" = "canary" ]; then
+          if [[ "$CHANNEL" == "canary" ]]; then
             PROFILE="canary"
           else
             PROFILE="release"
           fi
 
+          echo "Resolved -> version=${VERSION}, channel=${CHANNEL}, profile=${PROFILE}"
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
           echo "channel=$CHANNEL" >> "$GITHUB_OUTPUT"
           echo "profile=$PROFILE" >> "$GITHUB_OUTPUT"
@@ -103,7 +106,7 @@ jobs:
           path: target/${{ matrix.target }}/${{ needs.meta.outputs.profile }}/serve
 
   publish-to-pkgd:
-    name: Publish serve to pkgd Registry
+    name: Publish @global/serve to pkgd Registry
     needs: [meta, build]
     runs-on: ubuntu-latest
 
@@ -144,14 +147,15 @@ jobs:
           EOF
           cat ./dist/manifest.json
 
-      - name: Publish serve to pkgd Registry
+      - name: Publish @global/serve to pkgd Registry
         env:
           PKGD_REGISTRY_URL: ${{ vars.PKGD_REGISTRY_URL || 'https://pkgd.cc' }}
           PKGD_TOKEN: ${{ secrets.PKGD_TOKEN }}
+          PKGD_CHANNEL: ${{ needs.meta.outputs.channel }}
         run: |
           if [ -z "$PKGD_TOKEN" ]; then
             echo "PKGD_TOKEN secret not set; skipping pkgd registry publish."
             exit 0
           fi
           pkgd login --token "$PKGD_TOKEN"
-          pkgd publish ./dist --channel "${{ needs.meta.outputs.channel }}"
+          pkgd publish ./dist --channel "$PKGD_CHANNEL"
