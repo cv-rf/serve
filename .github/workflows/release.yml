@@ -1,0 +1,105 @@
+name: Build & Publish to pkgd
+
+on:
+  push:
+    tags:
+      - "v*"
+
+env:
+  PKG_NAME: serve
+  PKGD_REGISTRY: https://pkgd.cc
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Determine release channel & version
+        id: meta
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          VERSION="${TAG#v}"
+          if [[ "$TAG" == *"-canary"* ]]; then
+            CHANNEL="canary"
+            PROFILE="canary"
+          elif [[ "$TAG" == *"-beta"* ]]; then
+            CHANNEL="beta"
+            PROFILE="release"
+          else
+            CHANNEL="stable"
+            PROFILE="release"
+          fi
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "channel=$CHANNEL" >> "$GITHUB_OUTPUT"
+          echo "profile=$PROFILE" >> "$GITHUB_OUTPUT"
+
+      - name: Install Rust & cross-compilation toolchains
+        run: |
+          rustup toolchain install stable
+          rustup target add \
+            x86_64-unknown-linux-musl \
+            aarch64-unknown-linux-musl \
+            x86_64-unknown-linux-gnu \
+            aarch64-unknown-linux-gnu
+          sudo apt-get update && sudo apt-get install -y \
+            musl-tools \
+            gcc-aarch64-linux-gnu
+
+      - name: Build binaries for all targets
+        env:
+          PKGD_CHANNEL: ${{ steps.meta.outputs.channel }}
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER: aarch64-linux-gnu-gcc
+        run: |
+          TARGETS=(
+            "x86_64-unknown-linux-musl"
+            "aarch64-unknown-linux-musl"
+            "x86_64-unknown-linux-gnu"
+            "aarch64-unknown-linux-gnu"
+          )
+          for target in "${TARGETS[@]}"; do
+            cargo build --profile "${{ steps.meta.outputs.profile }}" --target "$target"
+          done
+
+      - name: Install pkgd CLI
+        run: |
+          curl -fsSL https://pkgd.cc/install.sh | sh
+          echo "$HOME/.pkgd/bin" >> "$GITHUB_PATH"
+
+      - name: Package & publish to pkgd
+        env:
+          PKGD_TOKEN: ${{ secrets.PKGD_TOKEN }}
+        run: |
+          PROFILE="${{ steps.meta.outputs.profile }}"
+          CHANNEL="${{ steps.meta.outputs.channel }}"
+          VERSION="${{ steps.meta.outputs.version }}"
+
+          pkgd publish \
+            --name "$PKG_NAME" \
+            --version "$VERSION" \
+            --channel "$CHANNEL" \
+            --arch x86_64 --libc musl \
+            --bin "target/x86_64-unknown-linux-musl/${PROFILE}/serve"
+
+          pkgd publish \
+            --name "$PKG_NAME" \
+            --version "$VERSION" \
+            --channel "$CHANNEL" \
+            --arch aarch64 --libc musl \
+            --bin "target/aarch64-unknown-linux-musl/${PROFILE}/serve"
+
+          pkgd publish \
+            --name "$PKG_NAME" \
+            --version "$VERSION" \
+            --channel "$CHANNEL" \
+            --arch x86_64 --libc gnu \
+            --bin "target/x86_64-unknown-linux-gnu/${PROFILE}/serve"
+
+          pkgd publish \
+            --name "$PKG_NAME" \
+            --version "$VERSION" \
+            --channel "$CHANNEL" \
+            --arch aarch64 --libc gnu \
+            --bin "target/aarch64-unknown-linux-gnu/${PROFILE}/serve"
