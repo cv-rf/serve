@@ -1,12 +1,13 @@
 [package]
 name = "serve"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 
 [dependencies]
 axum = "0.8"
 clap = { version = "4.5", features = ["derive"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net"] }
+tower = "0.5"
 tower-http = { version = "0.6", features = ["fs", "cors", "trace"] }
 tracing-subscriber = "0.3"
 
