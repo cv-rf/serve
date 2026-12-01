@@ -1,0 +1,23 @@
+[package]
+name = "serve"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+axum = "0.8"
+clap = { version = "4.5", features = ["derive"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net"] }
+tower-http = { version = "0.6", features = ["fs", "cors", "trace"] }
+tracing-subscriber = "0.3"
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+strip = true
+
+[profile.canary]
+inherits = "release"
+strip = false
+debug = 1
+overflow-checks = true
